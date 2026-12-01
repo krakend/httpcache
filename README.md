@@ -4,7 +4,9 @@ httpcache
 This a fork of github.com/gregjones/httpcache which includes various fixes.
 Original backends are removed since are not used by KrakenD.
 
-[![GoDoc](https://godoc.org/github.com/krakend/httpcache?status.svg)](https://godoc.org/github.com/krakend/httpcache)
+Used by [krakend-httpcache](https://github.com/krakend/krakend-httpcache).
+
+[![Go Reference](https://pkg.go.dev/badge/github.com/krakend/httpcache.svg)](https://pkg.go.dev/github.com/krakend/httpcache)
 
 Package httpcache provides a http.RoundTripper implementation that works as a mostly [RFC 7234](https://tools.ietf.org/html/rfc7234) compliant cache for http responses.
 
