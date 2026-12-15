@@ -1437,7 +1437,7 @@ func TestStaleIfErrorRequest(t *testing.T) {
 	tp.Transport = &tmock
 
 	// First time, response is cached on success
-	r, _ := http.NewRequest("GET", "http://somewhere.com/", nil)
+	r, _ := http.NewRequest("GET", "http://somewhere.com/", nil) // skipcq: GO-S1028
 	r.Header.Set("Cache-Control", "stale-if-error")
 	resp, err := tp.RoundTrip(r)
 	if err != nil {
@@ -1482,7 +1482,7 @@ func TestStaleIfErrorRequestLifetime(t *testing.T) {
 	tp.Transport = &tmock
 
 	// First time, response is cached on success
-	r, _ := http.NewRequest("GET", "http://somewhere.com/", nil)
+	r, _ := http.NewRequest("GET", "http://somewhere.com/", nil) // skipcq: GO-S1028
 	r.Header.Set("Cache-Control", "stale-if-error=100")
 	resp, err := tp.RoundTrip(r)
 	if err != nil {
@@ -1545,7 +1545,7 @@ func TestStaleIfErrorResponse(t *testing.T) {
 	tp.Transport = &tmock
 
 	// First time, response is cached on success
-	r, _ := http.NewRequest("GET", "http://somewhere.com/", nil)
+	r, _ := http.NewRequest("GET", "http://somewhere.com/", nil) // skipcq: GO-S1028
 	resp, err := tp.RoundTrip(r)
 	if err != nil {
 		t.Fatal(err)
@@ -1589,7 +1589,7 @@ func TestStaleIfErrorResponseLifetime(t *testing.T) {
 	tp.Transport = &tmock
 
 	// First time, response is cached on success
-	r, _ := http.NewRequest("GET", "http://somewhere.com/", nil)
+	r, _ := http.NewRequest("GET", "http://somewhere.com/", nil) // skipcq: GO-S1028
 	resp, err := tp.RoundTrip(r)
 	if err != nil {
 		t.Fatal(err)
@@ -1643,7 +1643,7 @@ func TestStaleIfErrorKeepsStatus(t *testing.T) {
 	tp.Transport = &tmock
 
 	// First time, response is cached on success
-	r, _ := http.NewRequest("GET", "http://somewhere.com/", nil)
+	r, _ := http.NewRequest("GET", "http://somewhere.com/", nil) // skipcq: GO-S1028
 	r.Header.Set("Cache-Control", "stale-if-error")
 	resp, err := tp.RoundTrip(r)
 	if err != nil {
