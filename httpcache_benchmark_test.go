@@ -41,24 +41,24 @@ func BenchmarkRoundTrip(b *testing.B) {
 			tp := NewMemoryCacheTransport()
 			tp.Transport = benchmarkBackend{}
 			tp.Shared = tc.shared
-			req, _ := http.NewRequest(http.MethodGet, "http://example.com/", http.NoBody)
+			req, _ := http.NewRequest(http.MethodGet, "http://example.com/", http.NoBody) // skipcq: GO-S1028
 			req.Header.Set("Accept", "application/json")
 			if tc.noCache {
 				// the cached response is never used, so every request is stored again
 				req.Header.Set("Cache-Control", "no-cache")
 			}
-			benchmarkRoundTrip(b, tp, req)
+			doBenchmarkRequest(b, tp, req)
 
 			b.ReportAllocs()
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
-				benchmarkRoundTrip(b, tp, req)
+				doBenchmarkRequest(b, tp, req)
 			}
 		})
 	}
 }
 
-func benchmarkRoundTrip(b *testing.B, tp *Transport, req *http.Request) {
+func doBenchmarkRequest(b *testing.B, tp *Transport, req *http.Request) {
 	resp, err := tp.RoundTrip(req)
 	if err != nil {
 		b.Fatal(err)
