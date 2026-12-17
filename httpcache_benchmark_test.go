@@ -41,7 +41,7 @@ func BenchmarkRoundTrip(b *testing.B) {
 			tp := NewMemoryCacheTransport()
 			tp.Transport = benchmarkBackend{}
 			tp.Shared = tc.shared
-			req, _ := http.NewRequest(http.MethodGet, "http://example.com/", http.NoBody) // skipcq: GO-S1028
+			req, _ := http.NewRequest(http.MethodGet, "http://example.com/", http.NoBody) // skipcq: GO-S1028 test URL, the transport never requests it
 			req.Header.Set("Accept", "application/json")
 			if tc.noCache {
 				// the cached response is never used, so every request is stored again
