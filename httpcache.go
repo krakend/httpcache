@@ -1,8 +1,9 @@
 // Package httpcache provides a http.RoundTripper implementation that works as a
 // mostly RFC-compliant cache for http responses.
 //
-// It is only suitable for use as a 'private' cache (i.e. for a web-browser or an API-client
-// and not for a shared proxy).
+// By default it behaves as a 'private' cache (i.e. for a web-browser or an API-client).
+// Set Transport.Shared to true when the cache is shared by several users, as in a proxy
+// or a gateway, so the rules of a shared cache (RFC 9111) apply.
 package httpcache
 
 import (
@@ -101,6 +102,15 @@ type Transport struct {
 	Cache     Cache
 	// If true, responses returned from the cache will be given an extra header, X-From-Cache
 	MarkCachedResponses bool
+	// If true, the cache follows the rules of a shared cache (RFC 9111): it does not store
+	// responses marked as private, nor responses to requests with Authorization unless the
+	// response allows it, it prefers s-maxage over max-age, and it does not serve a stale
+	// response with s-maxage, must-revalidate or proxy-revalidate without validating it.
+	// Going beyond the RFC, it does not store responses to requests with Cookie unless they
+	// are public or have s-maxage, and it never stores the Set-Cookie header.
+	// The rules apply when a response is stored: empty a persistent cache filled with
+	// Shared off before turning it on. Defaults to false (private cache).
+	Shared bool
 }
 
 // NewTransport returns a new Transport with the
@@ -119,11 +129,29 @@ func (t *Transport) Client() *http.Client {
 func varyMatches(cachedResp *http.Response, req *http.Request) bool {
 	for _, header := range headerAllCommaSepValues(cachedResp.Header, "vary") {
 		header = http.CanonicalHeaderKey(header)
-		if header != "" && req.Header.Get(header) != cachedResp.Header.Get("X-Varied-"+header) {
+		if header != "" && variedValue(req.Header, header) != cachedResp.Header.Get("X-Varied-"+header) {
 			return false
 		}
 	}
 	return true
+}
+
+// variedValue returns the values of the header name combined in a single line, as
+// RFC 9111 section 4.1 compares them: every line and comma-separated value, trimmed and
+// without the empty ones, joined with ", ". An absent header gives an empty string, like
+// an empty one.
+func variedValue(h http.Header, name string) string {
+	if lines := h[name]; len(lines) == 1 && !strings.Contains(lines[0], ",") {
+		return strings.TrimSpace(lines[0])
+	}
+	vs := headerAllCommaSepValues(h, name)
+	values := vs[:0]
+	for _, v := range vs {
+		if v != "" {
+			values = append(values, v)
+		}
+	}
+	return strings.Join(values, ", ")
 }
 
 // RoundTrip takes a Request and returns a Response
@@ -155,11 +183,19 @@ func (t *Transport) RoundTrip(req *http.Request) (resp *http.Response, err error
 			cachedResp.Header.Set(XFromCache, "1")
 		}
 
-		if varyMatches(cachedResp, req) {
+		matches := varyMatches(cachedResp, req)
+		if matches {
 			// Can only use cached value if the new request doesn't Vary significantly
-			freshness := getFreshness(cachedResp.Header, req.Header)
+			freshness := getFreshness(cachedResp.Header, req.Header, t.Shared)
 			if freshness == fresh {
 				return cachedResp, nil
+			}
+			// only-if-cached never contacts the origin, even when the stored response must
+			// be revalidated (RFC 9111, section 5.2.1.7)
+			if freshness == stale {
+				if _, ok := parseCacheControl(req.Header)["only-if-cached"]; ok {
+					return newGatewayTimeoutResponse(req), nil
+				}
 			}
 
 			if freshness == stale {
@@ -184,15 +220,16 @@ func (t *Transport) RoundTrip(req *http.Request) (resp *http.Response, err error
 		}
 
 		resp, err = transport.RoundTrip(req)
-		if err == nil && req.Method == "GET" && resp.StatusCode == http.StatusNotModified {
+		if err == nil && matches && req.Method == "GET" && resp.StatusCode == http.StatusNotModified {
 			// Replace the 304 response with the one from cache, but update with some new headers
 			endToEndHeaders := getEndToEndHeaders(resp.Header)
 			for _, header := range endToEndHeaders {
 				cachedResp.Header[header] = resp.Header[header]
 			}
 			resp = cachedResp
-		} else if (err != nil || (cachedResp != nil && resp.StatusCode >= 500)) &&
-			req.Method == "GET" && canStaleOnError(cachedResp.Header, req.Header) {
+		} else if (err != nil || (cachedResp != nil && resp.StatusCode >= 500)) && matches &&
+			req.Method == "GET" && !mustRevalidate(parseCacheControl(cachedResp.Header), t.Shared) &&
+			canStaleOnError(cachedResp.Header, req.Header) {
 			// In case of transport failure and stale-if-error activated, returns cached content
 			// when available
 			return cachedResp, nil
@@ -216,12 +253,11 @@ func (t *Transport) RoundTrip(req *http.Request) (resp *http.Response, err error
 		}
 	}
 
-	if cacheable && canStore(parseCacheControl(req.Header), parseCacheControl(resp.Header)) {
+	if cacheable && t.canStore(req, resp) {
 		for _, varyKey := range headerAllCommaSepValues(resp.Header, "vary") {
 			varyKey = http.CanonicalHeaderKey(varyKey)
 			fakeHeader := "X-Varied-" + varyKey
-			reqValue := req.Header.Get(varyKey)
-			if reqValue != "" {
+			if reqValue := variedValue(req.Header, varyKey); reqValue != "" {
 				resp.Header.Set(fakeHeader, reqValue)
 			}
 		}
@@ -238,6 +274,7 @@ func (t *Transport) RoundTrip(req *http.Request) (resp *http.Response, err error
 				OnEOF: func(r io.Reader) {
 					resp := *resp
 					resp.Body = io.NopCloser(r)
+					resp.Header = t.storedHeader(resp.Header)
 					respBytes, err := httputil.DumpResponse(&resp, true)
 					if err == nil {
 						t.Cache.Set(cacheKey, respBytes)
@@ -245,7 +282,11 @@ func (t *Transport) RoundTrip(req *http.Request) (resp *http.Response, err error
 				},
 			}
 		default:
-			respBytes, err := httputil.DumpResponse(resp, true)
+			stored := *resp
+			stored.Header = t.storedHeader(resp.Header)
+			respBytes, err := httputil.DumpResponse(&stored, true)
+			// DumpResponse replaces the body it reads with a copy
+			resp.Body = stored.Body
 			if err == nil {
 				t.Cache.Set(cacheKey, respBytes)
 			}
@@ -289,9 +330,9 @@ var clock timer = &realClock{}
 // stale indicates that the response needs validating before it is returned
 // transparent indicates the response should not be used to fulfil the request
 //
-// Because this is only a private cache, 'public' and 'private' in cache-control aren't
-// signficant. Similarly, smax-age isn't used.
-func getFreshness(respHeaders, reqHeaders http.Header) (freshness int) { // skipcq: GO-R1005
+// 'public' and 'private' in cache-control aren't significant here, since canStore
+// decides what is stored. A shared cache uses s-maxage instead of max-age when present.
+func getFreshness(respHeaders, reqHeaders http.Header, shared bool) (freshness int) { // skipcq: GO-R1005
 	respCacheControl := parseCacheControl(respHeaders)
 	reqCacheControl := parseCacheControl(reqHeaders)
 	if _, ok := reqCacheControl["no-cache"]; ok {
@@ -300,7 +341,10 @@ func getFreshness(respHeaders, reqHeaders http.Header) (freshness int) { // skip
 	if _, ok := respCacheControl["no-cache"]; ok {
 		return stale
 	}
-	if _, ok := reqCacheControl["only-if-cached"]; ok {
+	// a response that must be revalidated once stale can't be served stale because the
+	// request asks for it (RFC 9111, section 4.2.4)
+	revalidate := mustRevalidate(respCacheControl, shared)
+	if _, ok := reqCacheControl["only-if-cached"]; ok && !revalidate {
 		return fresh
 	}
 
@@ -315,7 +359,11 @@ func getFreshness(respHeaders, reqHeaders http.Header) (freshness int) { // skip
 
 	// If a response includes both an Expires header and a max-age directive,
 	// the max-age directive overrides the Expires header, even if the Expires header is more restrictive.
-	if maxAge, ok := respCacheControl["max-age"]; ok {
+	maxAge, hasMaxAge := respCacheControl["max-age"]
+	if sMaxAge, ok := respCacheControl["s-maxage"]; shared && ok {
+		maxAge, hasMaxAge = sMaxAge, true
+	}
+	if hasMaxAge {
 		lifetime, err = time.ParseDuration(maxAge + "s")
 		if err != nil {
 			lifetime = zeroDuration
@@ -333,10 +381,15 @@ func getFreshness(respHeaders, reqHeaders http.Header) (freshness int) { // skip
 	}
 
 	if maxAge, ok := reqCacheControl["max-age"]; ok {
-		// the client is willing to accept a response whose age is no greater than the specified time in seconds
-		lifetime, err = time.ParseDuration(maxAge + "s")
+		// the client is willing to accept a response whose age is no greater than the specified
+		// time in seconds: it can shorten the lifetime of the response, never extend it
+		// (RFC 9111, section 5.2.1.1)
+		reqLifetime, err := time.ParseDuration(maxAge + "s")
 		if err != nil {
-			lifetime = zeroDuration
+			reqLifetime = zeroDuration
+		}
+		if reqLifetime < lifetime {
+			lifetime = reqLifetime
 		}
 	}
 	if minfresh, ok := reqCacheControl["min-fresh"]; ok {
@@ -347,7 +400,7 @@ func getFreshness(respHeaders, reqHeaders http.Header) (freshness int) { // skip
 		}
 	}
 
-	if maxstale, ok := reqCacheControl["max-stale"]; ok {
+	if maxstale, ok := reqCacheControl["max-stale"]; ok && !revalidate {
 		// Indicates that the client is willing to accept a response that has exceeded its expiration time.
 		// If max-stale is assigned a value, then the client is willing to accept a response that has exceeded
 		// its expiration time by no more than the specified number of seconds.
@@ -370,6 +423,19 @@ func getFreshness(respHeaders, reqHeaders http.Header) (freshness int) { // skip
 	}
 
 	return stale
+}
+
+// mustRevalidate returns true when the cache can't serve the response once it is stale
+// without validating it with the origin: must-revalidate for every cache, and also
+// proxy-revalidate and s-maxage for a shared one (RFC 9111, sections 5.2.2.2, 5.2.2.8 and
+// 5.2.2.10).
+func mustRevalidate(cc cacheControl, shared bool) bool {
+	if _, ok := cc["must-revalidate"]; ok {
+		return true
+	}
+	_, proxy := cc["proxy-revalidate"]
+	_, sMaxAge := cc["s-maxage"]
+	return shared && (proxy || sMaxAge)
 }
 
 // Returns true if either the request or the response includes the stale-if-error
@@ -444,14 +510,54 @@ func getEndToEndHeaders(respHeaders http.Header) []string {
 	return endToEndHeaders
 }
 
-func canStore(reqCacheControl, respCacheControl cacheControl) (canStore bool) {
+func (t *Transport) canStore(req *http.Request, resp *http.Response) bool {
+	// a 304 only updates a stored response, it is not a response to store
+	if resp.StatusCode == http.StatusNotModified {
+		return false
+	}
+	respCacheControl := parseCacheControl(resp.Header)
 	if _, ok := respCacheControl["no-store"]; ok {
 		return false
 	}
-	if _, ok := reqCacheControl["no-store"]; ok {
+	if _, ok := parseCacheControl(req.Header)["no-store"]; ok {
+		return false
+	}
+	// a response with Vary: * never matches a later request (RFC 9111, section 4.1)
+	for _, v := range headerAllCommaSepValues(resp.Header, "vary") {
+		if v == "*" {
+			return false
+		}
+	}
+	if !t.Shared {
+		return true
+	}
+	// shared cache rules (RFC 9111, sections 3.5 and 5.2.2.7)
+	if _, ok := respCacheControl["private"]; ok {
+		return false
+	}
+	_, public := respCacheControl["public"]
+	_, sMaxAge := respCacheControl["s-maxage"]
+	_, mustRevalidate := respCacheControl["must-revalidate"]
+	if req.Header.Get("Authorization") != "" && !public && !sMaxAge && !mustRevalidate {
+		return false
+	}
+	// RFC 9111 has no rule for Cookie: this one goes beyond it, as a request with cookies
+	// is usually personalised
+	if req.Header.Get("Cookie") != "" && !public && !sMaxAge {
 		return false
 	}
 	return true
+}
+
+// storedHeader returns the headers to store with a response. A shared cache never
+// stores the Set-Cookie header, so a cookie set for one user is not sent to another
+func (t *Transport) storedHeader(h http.Header) http.Header {
+	if !t.Shared || len(h.Values("Set-Cookie")) == 0 {
+		return h
+	}
+	h = h.Clone()
+	h.Del("Set-Cookie")
+	return h
 }
 
 func newGatewayTimeoutResponse(req *http.Request) *http.Response {
@@ -483,17 +589,21 @@ type cacheControl map[string]string
 
 func parseCacheControl(headers http.Header) cacheControl {
 	cc := cacheControl{}
-	ccHeader := headers.Get("Cache-Control")
+	ccHeader := strings.Join(headers.Values("Cache-Control"), ",")
 	for _, part := range strings.Split(ccHeader, ",") {
 		part = strings.Trim(part, " ")
 		if part == "" {
 			continue
 		}
+		key, value := part, ""
 		if strings.ContainsRune(part, '=') {
 			keyval := strings.Split(part, "=")
-			cc[strings.Trim(keyval[0], " ")] = strings.Trim(keyval[1], ",")
-		} else {
-			cc[part] = ""
+			key, value = strings.Trim(keyval[0], " "), strings.Trim(keyval[1], ",")
+		}
+		key = strings.ToLower(key)
+		// a repeated directive keeps its first value (RFC 9111, section 4.2.1)
+		if _, ok := cc[key]; !ok {
+			cc[key] = value
 		}
 	}
 	return cc
